@@ -76,46 +76,106 @@ final class GroceryListViewModel {
         errorMessage = nil
 
         do {
-            // 1. Fetch & parse the recipe page
-            let result = try await RecipeFetcher.fetch(from: url)
-
-            // 2. Categorize ingredients (AI if available, keyword fallback otherwise)
-            #if canImport(FoundationModels)
-            let categorized: [(name: String, quantity: String, category: AisleCategory)]
             do {
-                categorized = try await IngredientCategorizer.categorize(result.ingredients) as [(name: String, quantity: String, category: AisleCategory)]
-            } catch {
-                // AI unavailable — fall back to keyword categorizer
-                let fallback: [String] = result.ingredients
-                categorized = IngredientCategorizer.categorizeWithKeywords(fallback)
-            }
-            #else
-            let categorized = IngredientCategorizer.categorize(result.ingredients)
-            #endif
-
-            // 3. Create the Recipe model
-            let steps = RecipeFetcher.extractSteps(from: result.steps)
-            // Use the page's time when it has one; otherwise ask the on-device model.
-            var totalMinutes = result.totalMinutes
-            var timeIsEstimated = false
-            if totalMinutes == nil {
-                totalMinutes = await RecipeTimeEstimator.estimateMinutes(
+                let result = try await RecipeFetcher.fetch(from: url)
+                try await saveRecipe(
+                    url: url,
                     title: result.title,
                     ingredients: result.ingredients,
-                    steps: steps
+                    steps: RecipeFetcher.extractSteps(from: result.steps),
+                    knownMinutes: result.totalMinutes
                 )
-                timeIsEstimated = totalMinutes != nil
+            } catch RecipeFetchError.noRecipeFound(_) where RecipeFetcher.isFacebook(url) {
+                // Reel pages have no recipe markup. Fall back to the caption on the public page.
+                try await addFacebookCaption(url)
             }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
 
-            let recipe = Recipe(
-                url: url,
-                title: result.title,
-                rawIngredients: result.ingredients,
-                steps: steps,
-                totalMinutes: totalMinutes
+        isLoading = false
+    }
+
+    /// Reads the caption of a Facebook reel from its public page and saves it as a recipe.
+    private func addFacebookCaption(_ url: String) async throws {
+        guard let caption = try await RecipeFetcher.publicCaption(from: url) else {
+            throw RecipeFetchError.noRecipeFound(host: "facebook.com")
+        }
+        let parsed = await CaptionParser.parse(caption)
+        guard !parsed.ingredients.isEmpty else {
+            throw CaptionParseError.noIngredients
+        }
+        try await saveRecipe(
+            url: url,
+            title: parsed.title,
+            ingredients: parsed.ingredients,
+            steps: parsed.steps,
+            knownMinutes: nil
+        )
+    }
+
+    /// Adds a recipe from caption text, such as a Facebook reel's description.
+    func addRecipeFromCaption(_ caption: String, title: String?) async {
+        isLoading = true
+        errorMessage = nil
+
+        do {
+            let parsed = await CaptionParser.parse(caption)
+            guard !parsed.ingredients.isEmpty else {
+                throw CaptionParseError.noIngredients
+            }
+            let typedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            try await saveRecipe(
+                url: "",
+                title: typedTitle.isEmpty ? parsed.title : typedTitle,
+                ingredients: parsed.ingredients,
+                steps: parsed.steps,
+                knownMinutes: nil
             )
-            recipe.timeIsEstimated = timeIsEstimated
-            modelContext.insert(recipe)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+
+        isLoading = false
+    }
+
+    /// Categorizes the ingredients, estimates a time if the source had none, and merges the
+    /// recipe into the grocery list.
+    private func saveRecipe(url: String, title: String, ingredients: [String], steps: [String], knownMinutes: Int?) async throws {
+        // Categorize ingredients (AI if available, keyword fallback otherwise)
+        #if canImport(FoundationModels)
+        let categorized: [(name: String, quantity: String, category: AisleCategory)]
+        do {
+            categorized = try await IngredientCategorizer.categorize(ingredients) as [(name: String, quantity: String, category: AisleCategory)]
+        } catch {
+            // AI unavailable — fall back to keyword categorizer
+            categorized = IngredientCategorizer.categorizeWithKeywords(ingredients)
+        }
+        #else
+        let categorized = IngredientCategorizer.categorize(ingredients)
+        #endif
+
+        // Create the Recipe model. Use the source's time when it has one; otherwise ask the on-device model.
+        var totalMinutes = knownMinutes
+        var timeIsEstimated = false
+        if totalMinutes == nil {
+            totalMinutes = await RecipeTimeEstimator.estimateMinutes(
+                title: title,
+                ingredients: ingredients,
+                steps: steps
+            )
+            timeIsEstimated = totalMinutes != nil
+        }
+
+        let recipe = Recipe(
+            url: url,
+            title: title,
+            rawIngredients: ingredients,
+            steps: steps,
+            totalMinutes: totalMinutes
+        )
+        recipe.timeIsEstimated = timeIsEstimated
+        modelContext.insert(recipe)
 
             // 4. Collect this recipe's ingredients in a dictionary keyed by canonical name,
             //    so "Tomatoes" and "tomato" from the same recipe land in one entry.
@@ -154,7 +214,7 @@ final class GroceryListViewModel {
             }
 
             // Remember which grocery item each recipe line went into, so the recipe can show its own lines.
-            if categorized.count == result.ingredients.count {
+            if categorized.count == ingredients.count {
                 recipe.lineItemKeys = categorized.map { entry in
                     let key = IngredientMatcher.key(for: entry.name)
                     return aliases[key] ?? key
@@ -190,13 +250,8 @@ final class GroceryListViewModel {
                 }
             }
 
-            try modelContext.save()
-            fetchAll()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-
-        isLoading = false
+        try modelContext.save()
+        fetchAll()
     }
 
     /// Adds an item by hand. If the list already has the same item, its quantity is combined and it is unchecked.

@@ -30,10 +30,10 @@ struct AllStepIngredients {
 #endif
 
 /// Thrown when a call runs past its time limit.
-private struct TimedOut: Error {}
+struct TimedOut: Error {}
 
 /// Lets only the first of two racing callers resume the continuation.
-private final class TimeoutGate: @unchecked Sendable {
+final class TimeoutGate: @unchecked Sendable {
     private let lock = NSLock()
     private var resumed = false
 
@@ -49,7 +49,7 @@ private final class TimeoutGate: @unchecked Sendable {
 
 /// Runs `operation`, but gives up after `seconds`. The model call can hang, and the spinner
 /// should not hang with it. The abandoned work is left to finish on its own.
-private func withTimeout<T>(seconds: Double, _ operation: @escaping @Sendable () async throws -> T) async throws -> T {
+func withTimeout<T>(seconds: Double, _ operation: @escaping @Sendable () async throws -> T) async throws -> T {
     let gate = TimeoutGate()
     return try await withCheckedThrowingContinuation { continuation in
         Task {
@@ -164,10 +164,14 @@ struct RecipeDetailView: View {
         }
     }
 
+    /// Recipes from pasted captions have no page to link to.
+    @ViewBuilder
     private var linkSection: some View {
-        Section {
-            Link(destination: URL(string: recipe.url) ?? URL(string: "about:blank")!) {
-                Label("View Original Recipe", systemImage: "safari")
+        if let url = URL(string: recipe.url), !recipe.url.isEmpty {
+            Section {
+                Link(destination: url) {
+                    Label("View Original Recipe", systemImage: "safari")
+                }
             }
         }
     }

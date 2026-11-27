@@ -72,6 +72,157 @@ struct RecipeFetchResult {
     var source: Source = .jsonLD
 }
 
+#if canImport(FoundationModels)
+@Generable
+struct CaptionRecipe {
+    @Guide(description: "Each ingredient line from the ingredient list, with its quantity exactly as written. Leave out section headings such as 'For the beef:'.")
+    var ingredients: [String]
+
+    @Guide(description: "Each cooking step as one sentence, without step numbers.")
+    var steps: [String]
+}
+#endif
+
+/// A recipe read from pasted caption text.
+struct ParsedCaption {
+    let title: String
+    let ingredients: [String]
+    let steps: [String]
+}
+
+enum CaptionParseError: LocalizedError {
+    case noIngredients
+
+    var errorDescription: String? {
+        "Couldn't find an ingredient list in that text. Copy the full caption, including the ingredients."
+    }
+}
+
+/// Reads a recipe from caption text, such as a social media post's description.
+/// The on-device model splits the sections when it's available. Otherwise plain rules do.
+enum CaptionParser {
+
+    private static let ingredientsHeader = #"(?i)\bingredients?\s*:"#
+    private static let stepsHeader = #"(?i)\b(here is how to make it|how to make it|instructions|directions|method|preparation)\b\s*:?"#
+
+    static func parse(_ caption: String) async -> ParsedCaption {
+        let text = caption.replacingOccurrences(of: "\r", with: "")
+        let title = firstLine(of: text)
+        let sections = splitSections(text)
+
+        #if canImport(FoundationModels)
+        if let modelResult = await modelParse(ingredients: sections.ingredients, steps: sections.steps) {
+            return ParsedCaption(title: title, ingredients: modelResult.ingredients, steps: modelResult.steps)
+        }
+        #endif
+
+        return ParsedCaption(
+            title: title,
+            ingredients: splitIngredients(sections.ingredients),
+            steps: splitSteps(sections.steps)
+        )
+    }
+
+    // MARK: - Sections
+
+    private static func firstLine(of text: String) -> String {
+        let line = text.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty } ?? "Pasted Recipe"
+        return line.count > 80 ? String(line.prefix(80)) : line
+    }
+
+    /// The text under the ingredients heading, and the text under the steps heading.
+    private static func splitSections(_ text: String) -> (ingredients: String, steps: String) {
+        guard let ingredientsRange = text.range(of: ingredientsHeader, options: .regularExpression) else {
+            return ("", "")
+        }
+        let afterIngredients = ingredientsRange.upperBound
+        if let stepsRange = text.range(of: stepsHeader, options: .regularExpression, range: afterIngredients..<text.endIndex) {
+            return (
+                String(text[afterIngredients..<stepsRange.lowerBound]),
+                String(text[stepsRange.upperBound...])
+            )
+        }
+        return (String(text[afterIngredients...]), "")
+    }
+
+    // MARK: - Rule-based splitting
+
+    private static func splitIngredients(_ block: String) -> [String] {
+        var result: [String] = []
+        for line in block.components(separatedBy: .newlines) {
+            // Some captions run the whole list onto one line. Split before each new amount,
+            // but not inside a fraction like "1 1/2".
+            let pieces = line
+                .replacingOccurrences(of: #"(?<=[A-Za-z)])(?<!\bof)\s+(?=\d|[½¼¾⅓⅔⅛])"#, with: "\n", options: .regularExpression)
+                .components(separatedBy: "\n")
+            for piece in pieces {
+                let cleaned = piece
+                    .replacingOccurrences(of: #"^[\s•\-\*▢☐☑✅]+"#, with: "", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if cleaned.isEmpty || cleaned.hasSuffix(":") { continue }
+                result.append(cleaned)
+            }
+        }
+        return result
+    }
+
+    private static func splitSteps(_ block: String) -> [String] {
+        var steps: [String] = []
+        for line in block.components(separatedBy: .newlines) {
+            // Numbered steps may share a line: "1 Season the beef. 2 Add the broth." splits before each number.
+            let pieces = line
+                .replacingOccurrences(of: #"(?<=[.!?])\s+(?=\d+\s+[A-Z])"#, with: "\n", options: .regularExpression)
+                .components(separatedBy: "\n")
+            for piece in pieces {
+                let cleaned = piece
+                    .replacingOccurrences(of: #"^\s*\d+[.)]?\s+"#, with: "", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                // Skip hashtag footers, which start with "#".
+                if cleaned.count > 15, !cleaned.hasPrefix("#") { steps.append(cleaned) }
+            }
+        }
+        return steps
+    }
+
+    // MARK: - Model-based splitting
+
+    #if canImport(FoundationModels)
+    private static func modelParse(ingredients: String, steps: String) async -> (ingredients: [String], steps: [String])? {
+        guard !ingredients.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+
+        let prompt = """
+        You are reading a recipe from a social media caption. Copy the ingredients and the steps as written.
+        Keep each ingredient's quantity. Leave out headings like "For the beef:".
+
+        INGREDIENTS SECTION:
+        \(String(ingredients.prefix(2500)))
+
+        STEPS SECTION:
+        \(String(steps.prefix(3000)))
+        """
+
+        do {
+            let session = LanguageModelSession()
+            let response = try await withTimeout(seconds: 45) {
+                try await session.respond(to: prompt, generating: CaptionRecipe.self)
+            }
+            let items = response.content.ingredients
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            let stepLines = response.content.steps
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            guard !items.isEmpty else { return nil }
+            return (items, stepLines)
+        } catch {
+            return nil
+        }
+    }
+    #endif
+}
+
 enum RecipeFetchError: LocalizedError {
     case invalidURL
     case noRecipeFound(host: String)
@@ -125,6 +276,91 @@ enum RecipeFetchError: LocalizedError {
 }
 
 struct RecipeFetcher {
+
+    static func isFacebook(_ urlString: String) -> Bool {
+        let host = URL(string: urlString)?.host?.lowercased() ?? ""
+        return host == "facebook.com" || host.hasSuffix(".facebook.com") || host == "fb.watch"
+    }
+
+    /// Facebook reel pages have no recipe markup, but they carry the post's text in embedded data.
+    /// This returns the caption that contains an ingredient list, or nil if none is found.
+    /// It reads only the public page, as a plain download, and never signs in.
+    static func publicCaption(from urlString: String) async throws -> String? {
+        guard let url = URL(string: urlString) else { return nil }
+        let (data, _) = try await URLSession.shared.data(from: url)
+        guard let html = String(data: data, encoding: .utf8) else { return nil }
+
+        // The post text appears as JSON string values and as HTML attributes such as title="…".
+        // Both keep line breaks as \n. The caption is the shortest candidate with an ingredient list,
+        // because longer strings are page scripts.
+        let sources: [(pattern: String, isAttribute: Bool)] = [
+            (#""((?:[^"\\]|\\.){80,})""#, false),
+            (#"(?:title|content|alt)="((?:[^"\\]|\\.){80,})""#, true),
+        ]
+        var best: String?
+        for source in sources {
+            guard let regex = try? NSRegularExpression(pattern: source.pattern) else { continue }
+            for match in regex.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
+                guard let range = Range(match.range(at: 1), in: html) else { continue }
+                let candidate = String(html[range])
+                guard candidate.range(of: #"(?i)ingredients?\s*:"#, options: .regularExpression) != nil else { continue }
+                let decoded = source.isAttribute ? decodeAttributeText(candidate) : decodeJSONString(candidate)
+                // Video titles start with view and reaction counts, such as "691K views · 15K reactions | ".
+                guard let text = decoded?.replacingOccurrences(
+                    of: #"^[^\n]{0,120}?\breactions\s*\|\s*"#,
+                    with: "",
+                    options: .regularExpression
+                ) else { continue }
+                // Prefer the candidate that also has the steps. Among equals, take the shortest,
+                // since the full caption is shorter than page scripts that quote it.
+                if let current = best {
+                    let betterSteps = hasStepsHeading(text) && !hasStepsHeading(current)
+                    let sameSteps = hasStepsHeading(text) == hasStepsHeading(current)
+                    if betterSteps || (sameSteps && text.count < current.count) {
+                        best = text
+                    }
+                } else {
+                    best = text
+                }
+            }
+        }
+        return best
+    }
+
+    private static func hasStepsHeading(_ text: String) -> Bool {
+        text.range(of: #"(?i)how to make|instructions|directions"#, options: .regularExpression) != nil
+    }
+
+    /// Decodes a JSON string body (\n, \", \uXXXX) by reading it as a JSON string.
+    private static func decodeJSONString(_ escaped: String) -> String? {
+        guard let json = "\"\(escaped)\"".data(using: .utf8),
+              let decoded = try? JSONSerialization.jsonObject(with: json, options: [.fragmentsAllowed]) as? String else {
+            return nil
+        }
+        return decoded
+    }
+
+    /// Decodes an HTML attribute value: \n and \" escapes plus HTML entities such as &#x2019;.
+    private static func decodeAttributeText(_ text: String) -> String {
+        var s = text
+            .replacingOccurrences(of: "\\n", with: "\n")
+            .replacingOccurrences(of: "\\\"", with: "\"")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&amp;", with: "&")
+        guard let regex = try? NSRegularExpression(pattern: #"&#(x?)([0-9a-fA-F]+);"#) else { return s }
+        // Replace from the end, so earlier ranges stay valid.
+        for match in regex.matches(in: s, range: NSRange(s.startIndex..., in: s)).reversed() {
+            guard let whole = Range(match.range, in: s),
+                  let flag = Range(match.range(at: 1), in: s),
+                  let digits = Range(match.range(at: 2), in: s) else { continue }
+            let isHex = !s[flag].isEmpty
+            guard let code = UInt32(s[digits], radix: isHex ? 16 : 10),
+                  let scalar = Unicode.Scalar(code) else { continue }
+            s.replaceSubrange(whole, with: String(Character(scalar)))
+        }
+        return s
+    }
 
     /// Facebook and Instagram wrap outside links in a redirect such as
     /// `https://l.facebook.com/l.php?u=<encoded destination>`. Returns the destination, or the input unchanged.

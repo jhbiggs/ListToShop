@@ -19,6 +19,7 @@ struct ContentView: View {
     @State private var recipesItem: GroceryItem?
     @State private var timeRecipe: Recipe?
     @State private var recipeToClear: Recipe?
+    @State private var showingCaption = false
 
     var body: some View {
         NavigationStack {
@@ -42,6 +43,11 @@ struct ContentView: View {
                     Text(viewModel?.errorMessage ?? "")
                 }
             )
+            .sheet(isPresented: $showingCaption) {
+                PasteCaptionView { caption, title in
+                    Task { await viewModel?.addRecipeFromCaption(caption, title: title) }
+                }
+            }
             .sheet(isPresented: $showingAddItem) {
                 AddItemView { newItems in
                     for item in newItems {
@@ -365,6 +371,13 @@ struct ContentView: View {
                 Label("Add Item", systemImage: "plus")
             }
         }
+        ToolbarItem(placement: .topBarTrailing) {
+            Button {
+                showingCaption = true
+            } label: {
+                Label("Paste Caption", systemImage: "doc.text")
+            }
+        }
         if let vm = viewModel, !vm.groceryItems.isEmpty {
             ToolbarItem(placement: .bottomBar) {
                 ShareLink(item: vm.checklistText, subject: Text("Grocery List")) {
@@ -542,7 +555,9 @@ struct ItemRecipesView: View {
                 } else {
                     Section("Used in") {
                         ForEach(item.recipes.sorted { $0.dateAdded > $1.dateAdded }) { recipe in
-                            Text(recipe.title)
+                            NavigationLink(destination: RecipeDetailView(recipe: recipe)) {
+                                Text(recipe.title)
+                            }
                         }
                     }
                 }
@@ -616,6 +631,54 @@ struct RecipeTimeEditor: View {
             }
         }
         .presentationDetents([.medium])
+    }
+}
+
+// MARK: - Paste Caption Sheet
+
+/// Takes recipe text copied from a post's caption, such as a Facebook reel's description.
+struct PasteCaptionView: View {
+    let onAdd: (String, String?) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var caption = ""
+    @State private var title = ""
+
+    private var canAdd: Bool {
+        !caption.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("Recipe title (optional)", text: $title)
+                }
+
+                Section {
+                    TextEditor(text: $caption)
+                        .frame(minHeight: 240)
+                } header: {
+                    Text("Caption")
+                } footer: {
+                    Text("Copy the whole caption, including the ingredient list and the steps.")
+                }
+            }
+            .navigationTitle("Paste Caption")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Add") {
+                        onAdd(caption, title)
+                        dismiss()
+                    }
+                    .disabled(!canAdd)
+                }
+            }
+        }
     }
 }
 
