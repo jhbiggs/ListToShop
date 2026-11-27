@@ -42,12 +42,16 @@ final class GroceryDataStore {
         return try context.fetch(descriptor)
     }
 
-    func fetchItemsByCategory() throws -> [(category: AisleCategory, items: [GroceryItem])] {
+    /// Unchecked items grouped by aisle, in the user's aisle order. Items whose aisle was deleted go to "Other".
+    func fetchItemsByCategory() throws -> [(category: String, items: [GroceryItem])] {
+        guard let context = modelContainer?.mainContext else { return [] }
+        let aisleNames = try context.fetch(FetchDescriptor<Aisle>(sortBy: [SortDescriptor(\.sortOrder)])).map(\.name)
+        let known = Set(aisleNames)
         let items = try fetchUncheckedItems()
-        let grouped = Dictionary(grouping: items) { $0.category }
-        return AisleCategory.allCases.compactMap { cat in
-            guard let catItems = grouped[cat], !catItems.isEmpty else { return nil }
-            return (category: cat, items: catItems)
+        let grouped = Dictionary(grouping: items) { known.contains($0.aisle) ? $0.aisle : "Other" }
+        return aisleNames.compactMap { name in
+            guard let catItems = grouped[name], !catItems.isEmpty else { return nil }
+            return (category: name, items: catItems)
         }
     }
 }

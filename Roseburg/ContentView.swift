@@ -14,12 +14,13 @@ struct ContentView: View {
     @State private var viewModel: GroceryListViewModel?
     @State private var urlText = ""
     @FocusState private var isURLFieldFocused: Bool
-    @State private var collapsedCategories: Set<AisleCategory> = []
+    @State private var collapsedCategories: Set<String> = []
     @State private var showingAddItem = false
     @State private var recipesItem: GroceryItem?
     @State private var timeRecipe: Recipe?
     @State private var recipeToClear: Recipe?
-    @State private var showingCaption = false
+    @State private var showingLibrary = false
+    @State private var showingAisles = false
 
     var body: some View {
         NavigationStack {
@@ -43,15 +44,20 @@ struct ContentView: View {
                     Text(viewModel?.errorMessage ?? "")
                 }
             )
-            .sheet(isPresented: $showingCaption) {
-                PasteCaptionView { caption, title in
-                    Task { await viewModel?.addRecipeFromCaption(caption, title: title) }
+            .sheet(isPresented: $showingAisles) {
+                if let vm = viewModel {
+                    AislesView(vm: vm)
+                }
+            }
+            .sheet(isPresented: $showingLibrary) {
+                if let vm = viewModel {
+                    LibraryView(vm: vm)
                 }
             }
             .sheet(isPresented: $showingAddItem) {
-                AddItemView { newItems in
+                AddItemView(aisleNames: viewModel?.aisleNames ?? IngredientCategorizer.defaultAisleNames) { newItems in
                     for item in newItems {
-                        viewModel?.addManualItem(name: item.name, quantity: item.quantity, category: item.category)
+                        viewModel?.addManualItem(name: item.name, quantity: item.quantity, aisle: item.aisle)
                     }
                 }
             }
@@ -176,7 +182,7 @@ struct ContentView: View {
                         }
                     } label: {
                         HStack {
-                            Text(section.category.displayName)
+                            Text(section.category)
                                 .font(.headline)
                                 .strikethrough(section.items.allSatisfy(\.isChecked))
                                 .foregroundStyle(section.items.allSatisfy(\.isChecked) ? .secondary : .primary)
@@ -233,11 +239,11 @@ struct ContentView: View {
         }
         .contextMenu {
             Menu("Change Aisle") {
-                ForEach(AisleCategory.allCases) { category in
+                ForEach(vm.aisles) { aisle in
                     Button {
-                        vm.setCategory(item, to: category)
+                        vm.setCategory(item, to: aisle.name)
                     } label: {
-                        Label(category.displayName, systemImage: category == item.category ? "checkmark" : "circle")
+                        Label(aisle.name, systemImage: aisle.name == item.aisle ? "checkmark" : "circle")
                     }
                 }
             }
@@ -352,11 +358,11 @@ struct ContentView: View {
             presenting: recipeToClear
         ) { recipe in
             Button("Clear \(recipe.title)", role: .destructive) {
-                vm.deleteRecipe(recipe)
+                vm.clearRecipe(recipe)
                 recipeToClear = nil
             }
         } message: { recipe in
-            Text("Removes \(recipe.title). Items only it needs are removed too. Shared items keep the amounts from the other recipes.")
+            Text("Moves \(recipe.title) to your Library, where you can add it back. Items only it needs come off the list. Shared items keep the amounts from the other recipes.")
         }
     }
 
@@ -373,9 +379,16 @@ struct ContentView: View {
         }
         ToolbarItem(placement: .topBarTrailing) {
             Button {
-                showingCaption = true
+                showingLibrary = true
             } label: {
-                Label("Paste Caption", systemImage: "doc.text")
+                Label("Library", systemImage: "books.vertical")
+            }
+        }
+        ToolbarItem(placement: .topBarTrailing) {
+            Button {
+                showingAisles = true
+            } label: {
+                Label("Aisles", systemImage: "list.bullet")
             }
         }
         if let vm = viewModel, !vm.groceryItems.isEmpty {
@@ -418,12 +431,14 @@ struct ContentView: View {
 // MARK: - Add Item Sheet
 
 struct AddItemView: View {
+    /// The user's aisles, in shopping order.
+    let aisleNames: [String]
     let onAdd: ([NewGroceryItem]) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var quantity = ""
-    @State private var pickedCategory: AisleCategory?
+    @State private var pickedAisle: String?
     @State private var isSorting = false
 
     /// Non-empty lines typed into the name field.
@@ -434,9 +449,9 @@ struct AddItemView: View {
     }
 
     /// Aisle guessed from the first typed line, used until the user picks one.
-    private var guessedCategory: AisleCategory {
-        guard let first = lines.first else { return .other }
-        return IngredientCategorizer.categorizeWithKeywords([first]).first?.category ?? .other
+    private var guessedAisle: String {
+        guard let first = lines.first else { return "Other" }
+        return IngredientCategorizer.categorizeWithKeywords([first]).first?.category ?? "Other"
     }
 
     /// Builds the items to add. A single line keeps the typed quantity. A pasted list is
@@ -444,18 +459,18 @@ struct AddItemView: View {
     private func buildItems() async -> [NewGroceryItem] {
         if lines.count <= 1 {
             guard let line = lines.first else { return [] }
-            let guessed = IngredientCategorizer.categorizeWithKeywords([line]).first?.category ?? .other
+            let guessed = IngredientCategorizer.categorizeWithKeywords([line]).first?.category ?? "Other"
             return [NewGroceryItem(
                 name: line,
                 quantity: quantity.trimmingCharacters(in: .whitespacesAndNewlines),
-                category: pickedCategory ?? guessed
+                aisle: pickedAisle ?? guessed
             )]
         }
 
         let cleaned = lines.map(Self.stripListMarkers).filter { !$0.isEmpty }
-        let sorted = await IngredientCategorizer.sortList(cleaned)
+        let sorted = await IngredientCategorizer.sortList(cleaned, aisles: aisleNames)
         return sorted.map { entry in
-            NewGroceryItem(name: entry.name, quantity: entry.quantity, category: pickedCategory ?? entry.category)
+            NewGroceryItem(name: entry.name, quantity: entry.quantity, aisle: pickedAisle ?? entry.category)
         }
     }
 
@@ -475,10 +490,10 @@ struct AddItemView: View {
         return s.trimmingCharacters(in: .whitespaces)
     }
 
-    private var categoryBinding: Binding<AisleCategory> {
+    private var aisleBinding: Binding<String> {
         Binding(
-            get: { pickedCategory ?? guessedCategory },
-            set: { pickedCategory = $0 }
+            get: { pickedAisle ?? guessedAisle },
+            set: { pickedAisle = $0 }
         )
     }
 
@@ -500,9 +515,9 @@ struct AddItemView: View {
                 }
 
                 Section {
-                    Picker("Aisle", selection: categoryBinding) {
-                        ForEach(AisleCategory.allCases) { category in
-                            Text(category.displayName).tag(category)
+                    Picker("Aisle", selection: aisleBinding) {
+                        ForEach(aisleNames, id: \.self) { name in
+                            Text(name).tag(name)
                         }
                     }
                 }
@@ -535,7 +550,7 @@ struct AddItemView: View {
 struct NewGroceryItem {
     let name: String
     let quantity: String
-    let category: AisleCategory
+    let aisle: String
 }
 
 // MARK: - Item Recipes Sheet
@@ -634,48 +649,248 @@ struct RecipeTimeEditor: View {
     }
 }
 
-// MARK: - Paste Caption Sheet
+// MARK: - Aisles
 
-/// Takes recipe text copied from a post's caption, such as a Facebook reel's description.
-struct PasteCaptionView: View {
-    let onAdd: (String, String?) -> Void
+/// The user's aisles. Drag to match the layout of your store. Add, rename, or delete as needed.
+struct AislesView: View {
+    let vm: GroceryListViewModel
 
     @Environment(\.dismiss) private var dismiss
-    @State private var caption = ""
-    @State private var title = ""
+    @State private var newName = ""
+    @State private var renaming: Aisle?
+    @State private var message: String?
 
-    private var canAdd: Bool {
-        !caption.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    ForEach(vm.aisles) { aisle in
+                        Button {
+                            renaming = aisle
+                        } label: {
+                            Text(aisle.name)
+                                .foregroundStyle(.primary)
+                        }
+                    }
+                    .onMove { source, destination in
+                        vm.moveAisles(from: source, to: destination)
+                    }
+                    .onDelete { offsets in
+                        let targets = offsets.map { vm.aisles[$0] }
+                        targets.forEach { vm.deleteAisle($0) }
+                    }
+                } header: {
+                    Text("Aisles")
+                } footer: {
+                    Text("Drag to match your store's layout. Tap an aisle to rename it. Items in a deleted aisle move to Other, which can't be renamed or deleted.")
+                }
+
+                Section("Add an aisle") {
+                    HStack {
+                        TextField("Aisle name", text: $newName)
+                        Button("Add") {
+                            if vm.addAisle(named: newName) {
+                                newName = ""
+                            } else {
+                                message = "That name is empty or already used."
+                            }
+                        }
+                        .disabled(newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+            }
+            .navigationTitle("Aisles")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    EditButton()
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .sheet(item: $renaming) { aisle in
+                RenameAisleSheet(aisle: aisle) { newName in
+                    vm.renameAisle(aisle, to: newName)
+                }
+            }
+            .alert(
+                "Couldn't change aisle",
+                isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })
+            ) {
+                Button("OK", role: .cancel) { message = nil }
+            } message: {
+                Text(message ?? "")
+            }
+        }
+    }
+}
+
+/// Renames one aisle. Returns false (and stays open) if the name isn't allowed.
+struct RenameAisleSheet: View {
+    let aisle: Aisle
+    let onSave: (String) -> Bool
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var name: String
+    @State private var rejected = false
+
+    init(aisle: Aisle, onSave: @escaping (String) -> Bool) {
+        self.aisle = aisle
+        self.onSave = onSave
+        _name = State(initialValue: aisle.name)
     }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("Recipe title (optional)", text: $title)
-                }
-
-                Section {
-                    TextEditor(text: $caption)
-                        .frame(minHeight: 240)
-                } header: {
-                    Text("Caption")
+                    TextField("Aisle name", text: $name)
                 } footer: {
-                    Text("Copy the whole caption, including the ingredient list and the steps.")
+                    if rejected {
+                        Text("That name is empty, already used, or reserved for Other.")
+                            .foregroundStyle(.red)
+                    }
                 }
             }
-            .navigationTitle("Paste Caption")
+            .navigationTitle("Rename Aisle")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Add") {
-                        onAdd(caption, title)
-                        dismiss()
+                    Button("Save") {
+                        if onSave(name) {
+                            dismiss()
+                        } else {
+                            rejected = true
+                        }
                     }
-                    .disabled(!canAdd)
+                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+}
+
+// MARK: - Recipe Library
+
+/// Recipes cleared from the list, and archived ones. A recipe can be added back to the list,
+/// archived, or deleted for good.
+struct LibraryView: View {
+    let vm: GroceryListViewModel
+
+    @Environment(\.dismiss) private var dismiss
+    @Query(sort: \Recipe.dateAdded, order: .reverse) private var allRecipes: [Recipe]
+    @State private var searchText = ""
+    @State private var recipeToDelete: Recipe?
+
+    private var library: [Recipe] {
+        matching(.library)
+    }
+
+    private var archived: [Recipe] {
+        matching(.archived)
+    }
+
+    /// Recipes with the given status that match the search, by title or ingredient.
+    private func matching(_ status: RecipeStatus) -> [Recipe] {
+        allRecipes.filter { recipe in
+            guard recipe.status == status else { return false }
+            guard !searchText.isEmpty else { return true }
+            return recipe.title.localizedCaseInsensitiveContains(searchText)
+                || recipe.rawIngredients.contains { $0.localizedCaseInsensitiveContains(searchText) }
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Library") {
+                    if library.isEmpty {
+                        Text(searchText.isEmpty ? "Recipes you clear from the list appear here." : "No matching recipes.")
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(library) { recipe in
+                        recipeRow(recipe)
+                            .swipeActions {
+                                Button {
+                                    Task { await vm.addFromLibrary(recipe) }
+                                } label: {
+                                    Label("Add to List", systemImage: "cart.badge.plus")
+                                }
+                                .tint(.green)
+
+                                Button {
+                                    vm.archiveRecipe(recipe)
+                                } label: {
+                                    Label("Archive", systemImage: "archivebox")
+                                }
+                                .tint(.orange)
+                            }
+                    }
+                }
+
+                if !archived.isEmpty {
+                    Section("Archived") {
+                        ForEach(archived) { recipe in
+                            recipeRow(recipe)
+                                .swipeActions {
+                                    Button(role: .destructive) {
+                                        recipeToDelete = recipe
+                                    } label: {
+                                        Label("Delete", systemImage: "trash")
+                                    }
+
+                                    Button {
+                                        vm.unarchiveRecipe(recipe)
+                                    } label: {
+                                        Label("Restore", systemImage: "tray.and.arrow.up")
+                                    }
+                                    .tint(.blue)
+                                }
+                        }
+                    }
+                }
+            }
+            .searchable(text: $searchText, prompt: "Search recipes and ingredients")
+            .navigationTitle("Library")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .confirmationDialog(
+                "Delete this recipe for good?",
+                isPresented: Binding(
+                    get: { recipeToDelete != nil },
+                    set: { if !$0 { recipeToDelete = nil } }
+                ),
+                presenting: recipeToDelete
+            ) { recipe in
+                Button("Delete \(recipe.title)", role: .destructive) {
+                    vm.deleteRecipePermanently(recipe)
+                    recipeToDelete = nil
+                }
+            } message: { _ in
+                Text("This can't be undone.")
+            }
+        }
+    }
+
+    private func recipeRow(_ recipe: Recipe) -> some View {
+        NavigationLink(destination: RecipeDetailView(recipe: recipe)) {
+            VStack(alignment: .leading) {
+                Text(recipe.title)
+                    .font(.headline)
+                if !recipe.url.isEmpty {
+                    Text(recipe.url)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
             }
         }
@@ -684,5 +899,5 @@ struct PasteCaptionView: View {
 
 #Preview {
     ContentView()
-        .modelContainer(for: [Recipe.self, GroceryItem.self], inMemory: true)
+        .modelContainer(for: [Recipe.self, GroceryItem.self, AisleRule.self, Aisle.self], inMemory: true)
 }

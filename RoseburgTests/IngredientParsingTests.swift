@@ -135,7 +135,7 @@ final class IngredientParsingTests: XCTestCase {
 
         let cases = IngredientCorpus.cases
         let lines = cases.map(\.line)
-        let results = try await IngredientCategorizer.categorize(lines) as [(name: String, quantity: String, category: AisleCategory)]
+        let results = try await IngredientCategorizer.categorize(lines) as [(name: String, quantity: String, category: String)]
 
         var rows: [String] = []
         if results.count != lines.count {
@@ -148,7 +148,7 @@ final class IngredientParsingTests: XCTestCase {
         for testCase in cases {
             let match = results.first { IngredientChecks.loosely(testCase.name, matches: $0.name) }
             if let match {
-                rows.append("✅ \(testCase.line)\n     → name: \(match.name) | amount: \(match.quantity) | aisle: \(match.category.rawValue)")
+                rows.append("✅ \(testCase.line)\n     → name: \(match.name) | amount: \(match.quantity) | aisle: \(match.category)")
             } else {
                 failed += 1
                 XCTFail("Apple Intelligence: no item named like \"\(testCase.name)\" for \"\(testCase.line)\".")

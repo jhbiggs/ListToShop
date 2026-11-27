@@ -18,11 +18,11 @@ struct RoseburgApp: App {
         // UI tests pass -uiTestingDemo to get sample data in memory. Real data is never touched.
         let demo = ProcessInfo.processInfo.arguments.contains("-uiTestingDemo")
         let container = demo
-            ? try! ModelContainer(for: Recipe.self, GroceryItem.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
-            : try! ModelContainer(for: Recipe.self, GroceryItem.self)
+            ? try! ModelContainer(for: Recipe.self, GroceryItem.self, AisleRule.self, Aisle.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+            : try! ModelContainer(for: Recipe.self, GroceryItem.self, AisleRule.self, Aisle.self)
         if demo { DemoData.seed(into: container.mainContext) }
         #else
-        let container = try! ModelContainer(for: Recipe.self, GroceryItem.self)
+        let container = try! ModelContainer(for: Recipe.self, GroceryItem.self, AisleRule.self, Aisle.self)
         #endif
         self.modelContainer = container
         GroceryDataStore.shared.configure(with: container)
@@ -121,15 +121,15 @@ enum DemoData {
         context.insert(rabe)
 
         let groceries = [
-            GroceryItem(name: "Broccoli rabe", quantity: "1 1/2 pounds", category: .produce, recipes: [rabe]),
-            GroceryItem(name: "Garlic", quantity: "2 cloves", category: .produce, recipes: [rabe]),
-            GroceryItem(name: "Onion", quantity: "1", category: .produce, recipes: [enchiladas]),
-            GroceryItem(name: "Chicken breast", quantity: "4", category: .meat, recipes: [enchiladas]),
-            GroceryItem(name: "Tomato sauce", quantity: "1 (15 ounce) can", category: .canned, recipes: [enchiladas]),
-            GroceryItem(name: "Flour tortilla", quantity: "8 (10 inch)", category: .bakery, recipes: [enchiladas]),
-            GroceryItem(name: "Orecchiette", quantity: "8 oz", category: .bakery, recipes: [rabe]),
-            GroceryItem(name: "Olive oil", quantity: "1/4 cup", category: .condiments, isChecked: true, recipes: [rabe]),
-            GroceryItem(name: "Paper towels", quantity: "", category: .other),
+            GroceryItem(name: "Broccoli rabe", quantity: "1 1/2 pounds", aisle: "Produce", recipes: [rabe]),
+            GroceryItem(name: "Garlic", quantity: "2 cloves", aisle: "Produce", recipes: [rabe]),
+            GroceryItem(name: "Onion", quantity: "1", aisle: "Produce", recipes: [enchiladas]),
+            GroceryItem(name: "Chicken breast", quantity: "4", aisle: "Meat", recipes: [enchiladas]),
+            GroceryItem(name: "Tomato sauce", quantity: "1 (15 ounce) can", aisle: "Canned", recipes: [enchiladas]),
+            GroceryItem(name: "Flour tortilla", quantity: "8 (10 inch)", aisle: "Bakery", recipes: [enchiladas]),
+            GroceryItem(name: "Orecchiette", quantity: "8 oz", aisle: "Bakery", recipes: [rabe]),
+            GroceryItem(name: "Olive oil", quantity: "1/4 cup", aisle: "Condiments", isChecked: true, recipes: [rabe]),
+            GroceryItem(name: "Paper towels", quantity: "", aisle: "Other"),
         ]
         groceries.forEach { context.insert($0) }
         try? context.save()

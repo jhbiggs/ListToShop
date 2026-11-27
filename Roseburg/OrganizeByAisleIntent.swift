@@ -38,15 +38,9 @@ struct OrganizeByAisleIntent: AppIntent {
         var output = "🛒 Shopping List for \(storeName)\n"
         output += String(repeating: "─", count: 30) + "\n\n"
 
-        // Aldi typical store order: produce → bakery → dairy → meat → frozen → canned → spices → condiments → snacks → beverages → other
-        let aisleOrder: [AisleCategory] = [
-            .produce, .bakery, .dairy, .meat, .frozen,
-            .canned, .spices, .condiments, .snacks, .beverages, .other
-        ]
-
-        for category in aisleOrder {
-            guard let section = grouped.first(where: { $0.category == category }) else { continue }
-            output += "📍 \(category.displayName)\n"
+        // Aisles come in the order the user set up in the app.
+        for section in grouped {
+            output += "📍 \(section.category)\n"
             for item in section.items {
                 let qty = item.quantity.isEmpty ? "" : " (\(item.quantity))"
                 output += "  ☐ \(item.name)\(qty)\n"

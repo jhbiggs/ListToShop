@@ -24,7 +24,7 @@ struct CategorizedIngredient {
     @Guide(description: "The quantity and unit as written in the recipe (e.g. '2 lbs', '1 cup'). Empty string if not specified.")
     var quantity: String
 
-    @Guide(description: "The grocery store aisle category. Must be exactly one of: produce, dairy, meat, bakery, frozen, canned, spices, beverages, snacks, condiments, other.")
+    @Guide(description: "The grocery store aisle. Copy exactly one aisle name from the list given in the prompt.")
     var category: String
 }
 
@@ -48,21 +48,24 @@ struct IngredientCategorizer {
     ///
     /// The list goes in small batches, and each answer is matched back to its line by
     /// number rather than by position. A line the model skips falls back to keyword parsing.
-    static func categorize(_ rawIngredients: [String]) async throws -> [(name: String, quantity: String, category: AisleCategory)] {
+    static func categorize(
+        _ rawIngredients: [String],
+        aisles: [String] = defaultAisleNames
+    ) async throws -> [(name: String, quantity: String, category: String)] {
         let batchSize = 10
-        var output: [(name: String, quantity: String, category: AisleCategory)] = []
+        var output: [(name: String, quantity: String, category: String)] = []
 
         for start in stride(from: 0, to: rawIngredients.count, by: batchSize) {
             let end = min(start + batchSize, rawIngredients.count)
             let batch = Array(rawIngredients[start..<end])
-            let answers = (try? await categorizeBatch(batch, firstLineNumber: start + 1, allLines: rawIngredients)) ?? [:]
+            let answers = (try? await categorizeBatch(batch, firstLineNumber: start + 1, allLines: rawIngredients, aisles: aisles)) ?? [:]
 
             for (offset, raw) in batch.enumerated() {
                 if let answer = answers[start + offset + 1] {
                     output.append(answer)
                 } else {
                     let fallback = categorizeWithKeywords([raw]).first
-                    output.append((name: fallback?.name ?? raw, quantity: fallback?.quantity ?? "", category: fallback?.category ?? .other))
+                    output.append((name: fallback?.name ?? raw, quantity: fallback?.quantity ?? "", category: fallback?.category ?? "Other"))
                 }
             }
         }
@@ -73,8 +76,9 @@ struct IngredientCategorizer {
     private static func categorizeBatch(
         _ batch: [String],
         firstLineNumber: Int,
-        allLines: [String]
-    ) async throws -> [Int: (name: String, quantity: String, category: AisleCategory)] {
+        allLines: [String],
+        aisles: [String]
+    ) async throws -> [Int: (name: String, quantity: String, category: String)] {
         let session = LanguageModelSession()
 
         let ingredientList = batch
@@ -87,7 +91,7 @@ struct IngredientCategorizer {
         1. The line number, copied exactly from the list.
         2. A short, clean ingredient name — just the food item, no quantities, units, or preparation notes. For example: "olive oil", "parsley", "shrimp", "orzo".
         3. The quantity and unit exactly as written (e.g. "2 lbs", "1/4 cup", "4 tablespoons"). Use empty string if not specified.
-        4. The grocery store aisle category.
+        4. The grocery store aisle. Use exactly one of these aisle names: \(aisles.joined(separator: ", ")).
 
         Return one answer per numbered line. Do not merge lines, skip lines, or move a quantity to a different line.
         IMPORTANT: The name must NEVER start with a period, unit abbreviation, or number. Only the food name.
@@ -103,15 +107,24 @@ struct IngredientCategorizer {
         )
 
         let validNumbers = firstLineNumber..<(firstLineNumber + batch.count)
-        var answers: [Int: (name: String, quantity: String, category: AisleCategory)] = [:]
+        var answers: [Int: (name: String, quantity: String, category: String)] = [:]
         for item in response.content.ingredients where validNumbers.contains(item.lineNumber) && answers[item.lineNumber] == nil {
-            let category = AisleCategory(rawValue: item.category.lowercased()) ?? .other
+            let category = matchAisle(item.category, in: aisles)
             let cleanedName = repairName(cleanAIName(item.name), rawIngredients: allLines)
             answers[item.lineNumber] = (name: cleanedName, quantity: item.quantity, category: category)
         }
         return answers
     }
     #endif
+
+    /// The built-in aisle names, used when the user hasn't set up their own list.
+    static let defaultAisleNames: [String] = AisleCategory.allCases.map(\.displayName)
+
+    /// The aisle the model named, matched to the user's aisles. Anything unmatched goes to "Other".
+    static func matchAisle(_ text: String, in aisles: [String]) -> String {
+        let wanted = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return aisles.first { $0.caseInsensitiveCompare(wanted) == .orderedSame } ?? "Other"
+    }
 
     /// Cleans up AI-generated ingredient names that may have leading punctuation,
     /// unit abbreviations, or other artifacts.
@@ -160,16 +173,16 @@ struct IngredientCategorizer {
     }
 
     /// Keyword-based categorizer — used as fallback or on non-AI devices.
-    static func categorize(_ ingredients: [String]) -> [(name: String, quantity: String, category: AisleCategory)] {
+    static func categorize(_ ingredients: [String]) -> [(name: String, quantity: String, category: String)] {
         return categorizeWithKeywords(ingredients)
     }
 
     /// Sorts a pasted grocery list into aisles. Uses the on-device model when available,
     /// and falls back to keyword matching otherwise.
-    static func sortList(_ lines: [String]) async -> [(name: String, quantity: String, category: AisleCategory)] {
+    static func sortList(_ lines: [String], aisles: [String] = defaultAisleNames) async -> [(name: String, quantity: String, category: String)] {
         #if canImport(FoundationModels)
         do {
-            return try await categorize(lines) as [(name: String, quantity: String, category: AisleCategory)]
+            return try await categorize(lines, aisles: aisles) as [(name: String, quantity: String, category: String)]
         } catch {
             return categorizeWithKeywords(lines)
         }
@@ -179,11 +192,11 @@ struct IngredientCategorizer {
     }
 
     /// Explicit keyword-based categorizer (avoids ambiguity with async overload).
-    static func categorizeWithKeywords(_ ingredients: [String]) -> [(name: String, quantity: String, category: AisleCategory)] {
+    static func categorizeWithKeywords(_ ingredients: [String]) -> [(name: String, quantity: String, category: String)] {
         return ingredients.map { raw in
             let (quantity, name) = splitQuantityAndName(raw)
             let simplified = simplifyName(name)
-            let category = categorize(ingredient: simplified)
+            let category = categorize(ingredient: simplified).displayName
             return (name: simplified, quantity: quantity, category: category)
         }
     }

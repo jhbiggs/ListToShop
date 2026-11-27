@@ -38,7 +38,7 @@ struct GroceryItemEntity: AppEntity {
         self.id = item.persistentModelID.hashValue.description
         self.name = item.name
         self.quantity = item.quantity
-        self.category = item.category.displayName
+        self.category = item.aisle
         self.isChecked = item.isChecked
     }
 
