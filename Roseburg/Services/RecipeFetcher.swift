@@ -7,6 +7,7 @@
 
 import Foundation
 import SwiftSoup
+import Vision
 
 #if canImport(FoundationModels)
 import FoundationModels
@@ -110,6 +111,15 @@ enum CaptionParser {
         let title = firstLine(of: text)
         let sections = splitSections(text)
 
+        // Pasted posts often have no "Ingredients:" heading. Read them line by line instead.
+        if sections.ingredients.isEmpty, let unlabeled = splitUnlabeled(text) {
+            return ParsedCaption(
+                title: title,
+                ingredients: splitIngredients(unlabeled.ingredients.joined(separator: "\n")),
+                steps: unlabeled.steps
+            )
+        }
+
         #if canImport(FoundationModels)
         if let modelResult = await modelParse(ingredients: sections.ingredients, steps: sections.steps) {
             return ParsedCaption(title: title, ingredients: modelResult.ingredients, steps: modelResult.steps)
@@ -126,11 +136,66 @@ enum CaptionParser {
     // MARK: - Sections
 
     private static func firstLine(of text: String) -> String {
-        let line = text.components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first { !$0.isEmpty } ?? "Pasted Recipe"
+        let line = usefulLines(text).first { !startsWithAmount($0) } ?? "Pasted Recipe"
         return line.count > 80 ? String(line.prefix(80)) : line
     }
+
+    // MARK: - Text without headings
+
+    /// Lines of pasted text with phone and app chrome removed: clock, bullets, reply and comment
+    /// prompts, like counts, and the author line.
+    private static func usefulLines(_ text: String) -> [String] {
+        let chrome = #"(?i)(^\d{1,2}:\d{2}|•|^reply$|view \d+ repl|write a comment|^messages$|^\d+$|^\d+\s+author$|by author)"#
+        return text.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && $0.range(of: chrome, options: .regularExpression) == nil }
+    }
+
+    /// Fixes common typos in pasted amounts: "11b" for "1 lb", and "1lb" or "28oz" with no space.
+    private static func fixAmountTypos(_ line: String) -> String {
+        line.replacingOccurrences(of: #"^11b\b"#, with: "1 lb", options: .regularExpression)
+            .replacingOccurrences(of: #"^(\d+)(lbs?|oz)\b"#, with: "$1 $2", options: .regularExpression)
+    }
+
+    /// Ingredient lines start with an amount: a digit or a fraction character.
+    private static func startsWithAmount(_ line: String) -> Bool {
+        line.range(of: #"^[\d½¼¾⅓⅔⅛]"#, options: .regularExpression) != nil
+    }
+
+    /// Finds the ingredient block and the steps in text that has no headings. Ingredients start
+    /// with an amount and run until the prose begins. Wrapped lines are joined to the line before.
+    /// The rest of the text is split into sentences, one per step.
+    static func splitUnlabeled(_ text: String) -> (ingredients: [String], steps: [String])? {
+        let lines = usefulLines(text)
+        guard let start = lines.firstIndex(where: startsWithAmount) else { return nil }
+
+        var ingredients: [String] = []
+        var index = start
+        while index < lines.count {
+            let line = lines[index]
+            if startsWithAmount(line) {
+                ingredients.append(fixAmountTypos(line))
+            } else if line.first?.isLowercase == true, let previous = ingredients.popLast() {
+                ingredients.append(previous + " " + line)
+            } else if !ingredients.isEmpty, line.count <= 40, !line.hasSuffix(".") {
+                // A short item without an amount, such as "Salt and pepper".
+                ingredients.append(line)
+            } else {
+                break
+            }
+            index += 1
+        }
+
+        let prose = lines[index...].joined(separator: " ")
+        let steps = prose
+            .replacingOccurrences(of: #"(?<=[.!?])\s+(?=[A-Z])"#, with: "\n", options: .regularExpression)
+            .components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { $0.count > 15 }
+        return (ingredients, steps)
+    }
+
+    // MARK: - Sections
 
     /// The text under the ingredients heading, and the text under the steps heading.
     private static func splitSections(_ text: String) -> (ingredients: String, steps: String) {
@@ -221,6 +286,52 @@ enum CaptionParser {
         }
     }
     #endif
+}
+
+/// Reads the printed text from recipe photos, on the device, with Apple's Vision framework.
+enum PhotoTextReader {
+
+    /// The text of each page, in order, one block per page.
+    static func readText(from pages: [CGImage]) async throws -> String {
+        var pageTexts: [String] = []
+        for page in pages {
+            pageTexts.append(try await readPage(page))
+        }
+        return pageTexts.joined(separator: "\n\n")
+    }
+
+    private static func readPage(_ image: CGImage) async throws -> String {
+        try await withCheckedThrowingContinuation { continuation in
+            let request = VNRecognizeTextRequest { request, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                    return
+                }
+                let observations = (request.results as? [VNRecognizedTextObservation]) ?? []
+                // Vision's origin is the bottom left. Sort top to bottom, then left to right.
+                let sorted = observations.sorted { a, b in
+                    if abs(a.boundingBox.midY - b.boundingBox.midY) > 0.01 {
+                        return a.boundingBox.midY > b.boundingBox.midY
+                    }
+                    return a.boundingBox.minX < b.boundingBox.minX
+                }
+                let lines = sorted.compactMap { $0.topCandidates(1).first?.string }
+                continuation.resume(returning: lines.joined(separator: "\n"))
+            }
+            request.recognitionLevel = .accurate
+            request.usesLanguageCorrection = true
+            request.recognitionLanguages = ["en-US"]
+
+            let handler = VNImageRequestHandler(cgImage: image, options: [:])
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    try handler.perform([request])
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
 }
 
 enum RecipeFetchError: LocalizedError {

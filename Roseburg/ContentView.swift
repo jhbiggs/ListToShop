@@ -7,6 +7,8 @@
 
 import SwiftUI
 import SwiftData
+import PhotosUI
+import VisionKit
 
 struct ContentView: View {
 
@@ -21,6 +23,7 @@ struct ContentView: View {
     @State private var recipeToClear: Recipe?
     @State private var showingLibrary = false
     @State private var showingAisles = false
+    @State private var showingPhotoRecipe = false
 
     var body: some View {
         NavigationStack {
@@ -44,6 +47,11 @@ struct ContentView: View {
                     Text(viewModel?.errorMessage ?? "")
                 }
             )
+            .sheet(isPresented: $showingPhotoRecipe) {
+                if let vm = viewModel {
+                    PhotoRecipeView(vm: vm)
+                }
+            }
             .sheet(isPresented: $showingAisles) {
                 if let vm = viewModel {
                     AislesView(vm: vm)
@@ -378,17 +386,40 @@ struct ContentView: View {
             }
         }
         ToolbarItem(placement: .topBarTrailing) {
-            Button {
-                showingLibrary = true
+            Menu {
+                Button {
+                    showingLibrary = true
+                } label: {
+                    Label("Library", systemImage: "books.vertical")
+                }
+                Button {
+                    showingAisles = true
+                } label: {
+                    Label("Edit Aisles", systemImage: "tag")
+                }
+                Button {
+                    showingPhotoRecipe = true
+                } label: {
+                    Label("Add from Photos", systemImage: "camera")
+                }
+                if let vm = viewModel, !vm.groceryItems.isEmpty {
+                    let allCategories = Set(vm.itemsByCategory.map(\.category))
+                    let allCollapsed = allCategories.isSubset(of: collapsedCategories)
+                    Button {
+                        withAnimation {
+                            if allCollapsed {
+                                collapsedCategories.removeAll()
+                            } else {
+                                collapsedCategories = allCategories
+                            }
+                        }
+                    } label: {
+                        Label(allCollapsed ? "Expand All" : "Collapse All",
+                              systemImage: allCollapsed ? "chevron.down" : "chevron.up")
+                    }
+                }
             } label: {
-                Label("Library", systemImage: "books.vertical")
-            }
-        }
-        ToolbarItem(placement: .topBarTrailing) {
-            Button {
-                showingAisles = true
-            } label: {
-                Label("Aisles", systemImage: "list.bullet")
+                Label("More", systemImage: "ellipsis.circle")
             }
         }
         if let vm = viewModel, !vm.groceryItems.isEmpty {
@@ -397,24 +428,9 @@ struct ContentView: View {
                     Label("Share Checklist", systemImage: "square.and.arrow.up")
                 }
             }
-        }
-        if let vm = viewModel, !vm.groceryItems.isEmpty {
             ToolbarItem(placement: .cancellationAction) {
                 Button("Clear All", role: .destructive) {
                     vm.clearAll()
-                }
-            }
-            ToolbarItem(placement: .primaryAction) {
-                let allCategories = Set(vm.itemsByCategory.map(\.category))
-                let allCollapsed = allCategories.isSubset(of: collapsedCategories)
-                Button(allCollapsed ? "Expand All" : "Collapse All") {
-                    withAnimation {
-                        if allCollapsed {
-                            collapsedCategories.removeAll()
-                        } else {
-                            collapsedCategories = allCategories
-                        }
-                    }
                 }
             }
         }
@@ -894,6 +910,241 @@ struct LibraryView: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - Recipe From Photos
+
+/// Wraps Apple's document scanner, which takes one or more pages with the camera.
+struct DocumentScanner: UIViewControllerRepresentable {
+    let onScan: ([UIImage]) -> Void
+    let onCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onScan: onScan, onCancel: onCancel)
+    }
+
+    func makeUIViewController(context: Context) -> VNDocumentCameraViewController {
+        let controller = VNDocumentCameraViewController()
+        controller.delegate = context.coordinator
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: VNDocumentCameraViewController, context: Context) {}
+
+    final class Coordinator: NSObject, VNDocumentCameraViewControllerDelegate {
+        let onScan: ([UIImage]) -> Void
+        let onCancel: () -> Void
+
+        init(onScan: @escaping ([UIImage]) -> Void, onCancel: @escaping () -> Void) {
+            self.onScan = onScan
+            self.onCancel = onCancel
+        }
+
+        func documentCameraViewController(_ controller: VNDocumentCameraViewController, didFinishWith scan: VNDocumentCameraScan) {
+            let pages = (0..<scan.pageCount).map { scan.imageOfPage(at: $0) }
+            onScan(pages)
+        }
+
+        func documentCameraViewControllerDidCancel(_ controller: VNDocumentCameraViewController) {
+            onCancel()
+        }
+
+        func documentCameraViewController(_ controller: VNDocumentCameraViewController, didFailWithError error: Error) {
+            onCancel()
+        }
+    }
+}
+
+/// Builds a recipe from photos of a recipe book page or pages. The text is read on the device,
+/// then the user checks and edits it before it's saved.
+struct PhotoRecipeView: View {
+    let vm: GroceryListViewModel
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var pages: [UIImage] = []
+    @State private var pickerItems: [PhotosPickerItem] = []
+    @State private var showingScanner = false
+    @State private var isReading = false
+    @State private var readMessage: String?
+    @State private var title = ""
+    @State private var ingredientsText = ""
+    @State private var stepsText = ""
+    @State private var isSaving = false
+    /// The whole recipe as plain text. Read Pages fills it, or you can paste it in.
+    @State private var rawText = ""
+
+    private var ingredientLines: [String] {
+        lines(in: ingredientsText)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    if VNDocumentCameraViewController.isSupported {
+                        Button {
+                            showingScanner = true
+                        } label: {
+                            Label("Take Photos", systemImage: "camera")
+                        }
+                    }
+                    PhotosPicker(selection: $pickerItems, maxSelectionCount: 10, matching: .images) {
+                        Label("Choose Photos", systemImage: "photo.on.rectangle")
+                    }
+                    if !pages.isEmpty {
+                        Text("\(pages.count) page\(pages.count == 1 ? "" : "s") ready")
+                            .foregroundStyle(.secondary)
+                        Button {
+                            Task { await readPages() }
+                        } label: {
+                            if isReading {
+                                ProgressView()
+                            } else {
+                                Label("Read Pages", systemImage: "text.viewfinder")
+                            }
+                        }
+                        .disabled(isReading)
+                    }
+                } header: {
+                    Text("Pages")
+                } footer: {
+                    Text("Add pages in reading order. The text is read on your device.")
+                }
+
+                if let readMessage {
+                    Section {
+                        Text(readMessage)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Section {
+                    TextEditor(text: $rawText)
+                        .frame(minHeight: 200)
+                    Button("Split Now") {
+                        Task { await splitText() }
+                    }
+                } header: {
+                    Text("Recipe Text")
+                } footer: {
+                    Text("Paste the whole recipe here. It splits into sections automatically a moment after you stop typing.")
+                }
+
+                Section("Recipe") {
+                    TextField("Title", text: $title)
+                }
+
+                Section {
+                    TextEditor(text: $ingredientsText)
+                        .frame(minHeight: 140)
+                } header: {
+                    Text("Ingredients")
+                } footer: {
+                    Text("One ingredient per line. Correct anything the reading got wrong.")
+                }
+
+                Section {
+                    TextEditor(text: $stepsText)
+                        .frame(minHeight: 140)
+                } header: {
+                    Text("Steps")
+                } footer: {
+                    Text("One step per line.")
+                }
+            }
+            .task(id: rawText) {
+                // Wait a moment after the last change, so typing or pasting settles before the split runs.
+                try? await Task.sleep(for: .milliseconds(600))
+                guard !Task.isCancelled else { return }
+                await splitText()
+            }
+            .navigationTitle("Recipe From Photos")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        Task { await save() }
+                    }
+                    .disabled(ingredientLines.isEmpty || isSaving)
+                }
+            }
+            .onChange(of: pickerItems) { _, items in
+                Task { await loadPicked(items) }
+            }
+            .fullScreenCover(isPresented: $showingScanner) {
+                DocumentScanner(
+                    onScan: { scanned in
+                        pages += scanned
+                        showingScanner = false
+                    },
+                    onCancel: { showingScanner = false }
+                )
+                .ignoresSafeArea()
+            }
+        }
+    }
+
+    /// Loads the photos the user picked, then clears the picker so the same photos can be picked again.
+    private func loadPicked(_ items: [PhotosPickerItem]) async {
+        guard !items.isEmpty else { return }
+        var loaded: [UIImage] = []
+        for item in items {
+            if let data = try? await item.loadTransferable(type: Data.self),
+               let image = UIImage(data: data) {
+                loaded.append(image)
+            }
+        }
+        pages += loaded
+        pickerItems = []
+    }
+
+    /// Reads the text on every page, then fills in the title, ingredients, and steps for review.
+    private func readPages() async {
+        isReading = true
+        readMessage = nil
+        let images = pages.compactMap(\.cgImage)
+        do {
+            rawText = try await PhotoTextReader.readText(from: images)
+            await splitText()
+        } catch {
+            readMessage = "Couldn't read the pages: \(error.localizedDescription)"
+        }
+        isReading = false
+    }
+
+    /// Splits the recipe text into a title, ingredients, and steps, for the user to check.
+    private func splitText() async {
+        guard !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            readMessage = nil
+            return
+        }
+        let parsed = await CaptionParser.parse(rawText)
+        title = parsed.title
+        ingredientsText = parsed.ingredients.joined(separator: "\n")
+        stepsText = parsed.steps.joined(separator: "\n")
+        readMessage = "Found \(parsed.ingredients.count) ingredients and \(parsed.steps.count) steps."
+            + (parsed.ingredients.isEmpty ? " Type or paste the ingredients below." : " Check the sections below, then tap Save.")
+    }
+
+    private func save() async {
+        isSaving = true
+        await vm.addRecipeFromPhotos(
+            title: title,
+            ingredients: ingredientLines,
+            steps: lines(in: stepsText)
+        )
+        isSaving = false
+        dismiss()
+    }
+
+    private func lines(in text: String) -> [String] {
+        text.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
     }
 }
 

@@ -15,5 +15,7 @@
 			</array>
 		</dict>
 	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>Take photos of recipe pages to add them to your list.</string>
 </dict>
 </plist>

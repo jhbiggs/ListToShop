@@ -124,6 +124,25 @@ final class GroceryListViewModel {
         )
     }
 
+    /// Saves a recipe the user reviewed after reading it from photos.
+    func addRecipeFromPhotos(title: String, ingredients: [String], steps: [String]) async {
+        isLoading = true
+        errorMessage = nil
+        do {
+            let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            try await saveRecipe(
+                url: "",
+                title: cleanTitle.isEmpty ? "Photo Recipe" : cleanTitle,
+                ingredients: ingredients,
+                steps: steps,
+                knownMinutes: nil
+            )
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+        isLoading = false
+    }
+
     /// Creates a recipe from parsed ingredients and steps, estimates a time if the source had none,
     /// and merges it into the grocery list.
     private func saveRecipe(url: String, title: String, ingredients: [String], steps: [String], knownMinutes: Int?) async throws {
